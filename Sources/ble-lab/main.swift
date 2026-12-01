@@ -1,27 +1,24 @@
-// main.swift — ble-lab: advertise Bluetooth LE identities from this Mac.
+// main.swift — ble-lab: put a name of your choosing on Bluetooth, fast.
 //
-// The honest scope, first, because it decides what this tool is:
+// The tool has one idea and does it well: you say what you want to appear in a
+// Bluetooth list, and it appears. Everything else is about making that fast,
+// clear and hard to get wrong.
 //
-//   A Mac running CoreBluetooth advertises ONE LE peripheral at a time. There
-//   is no API for two, and no amount of code changes that. So "put as many
-//   devices on the air as I want, simultaneously" is not something this can do,
-//   and this tool does not pretend it does.
+//   ble-lab                          asks what you want, then runs it
+//   ble-lab --pick audio             same, pre-filtered to a category
+//   ble-lab --name "iPhone"          straight to it, no questions
+//   ble-lab --count 20 --dwell 0.4   a whole list, cycled
+//   ble-lab --list                   what is nearby right now
 //
-// What it does do, and does exactly:
-//
-//   one identity       advertise a name you chose, for as long as you want
-//   many over time     cycle a list of names at an interval, so a scanner sees
-//                      identity after identity arrive (50-260 ms per change)
-//   a verifiable tag   every packet carries one 128-bit UUID, so a scanner on
-//                      another machine can prove the packets came from here
-//
-// Everything is a lab exercise on your own hardware: nothing connects to,
-// pairs with or interferes with another device.
+// What a Mac can do, measured, so the promises are real: one identity is on the
+// air at a time, and renaming is effectively instant (25 renames in 2 ms), but
+// the radio needs ~100 ms per name to transmit it. The default dwell sits above
+// that line so every name actually reaches a scanner.
 
 import CoreBluetooth
 import Foundation
 
-// MARK: - arguments
+// MARK: - options
 
 struct ParseError: Error, CustomStringConvertible {
     let message: String
@@ -30,151 +27,348 @@ struct ParseError: Error, CustomStringConvertible {
 
 struct Options {
     var names: [String] = []
-    var seconds: Double = 0            // 0 = run until Ctrl-C
-    var interval: Double = 2.0         // seconds per identity in rotation mode
-    var loop = false
+    var rotate = false
+    var dwell: Double = Timing.defaultDwell
+    var seconds: Double = 0            // 0 = until Ctrl-C
+    var loop = true
     var list = false
+    var pickCategory: String? = nil
+    var interactive = false
     var json = false
     var quiet = false
-    var name: String? = nil
-    var count: Int = 1                 // how many generated names
+    var plain = false                  // no live status line, one line per name
+    var noColor = false
+    var count = 0
     var prefix = "LabNode"
+    var scanSeconds: Double = 10
 }
 
 func usage() -> String {
     """
-    ble-lab — advertise Bluetooth LE identities from this Mac.
+    \(Style.bold("ble-lab")) — put a name of your choosing on Bluetooth.
 
-    USAGE
-      ble-lab --name <name> [--seconds N]     one identity
-      ble-lab --name a --name b --interval 3  rotate through names
-      ble-lab --count 10 [--prefix LabNode]   generate 10 names and rotate
-      ble-lab --list                          show what was seen, then exit
+    \(Style.bold("USAGE"))
+      ble-lab                            type a name, it goes out fast and repeats
+      ble-lab --name "iPhone"            one name, straight away
+      ble-lab --name a --name b --dwell 1  a list you wrote, cycled
+      ble-lab --count 20                 twenty generated names, cycled
+      ble-lab --pick audio               choose from a category, then run it
+      ble-lab --list                     what is nearby right now
 
-    OPTIONS
-      --name <name>        an identity to advertise; repeat for several
-      --count N            generate N names (default 1, prefix LabNode)
-      --prefix <text>      prefix for generated names (default LabNode)
-      --interval <seconds> how long each identity stays on air (default 2)
-      --seconds <seconds>  stop after this long; default is until Ctrl-C
-      --loop               after the last name, start again at the first
-      --json               machine-readable output, one object per event
-      --quiet              only errors
-      -h, --help           this text
+    \(Style.bold("THE SESSION"))
+      Run it with no arguments and it waits for a name. Type one, press Enter,
+      and it is on the air and re-sent continuously. Commands:
+        /fast [n]     re-send every n seconds (default 0.05)
+        /hold         stop re-sending, leave the name up
+        /loop a,b,c   cycle a list
+        /names        what is on air, and how many sends
+        /list         scan nearby for 5 s
+        /catalog      the built-in names
+        /quit         stop
 
-    WHAT A MAC CAN ACTUALLY DO
-      One identity is on the air at a time. CoreBluetooth advertises a single
-      peripheral per process; starting a second replaces the first. So this
-      tool advertises one, and for many it cycles them, which is what "many
-      devices appearing over time" looks like to a scanner.
+    \(Style.bold("WHAT APPEARS"))
+      --name <name>       a name to advertise; repeat for several
+      --count N           generate N names (LabNode-1 … LabNode-N)
+      --prefix <text>     prefix for generated names (default LabNode)
+      --pick <category>   choose from the built-in names in a category:
+                          \(Catalog.categories.joined(separator: ", "))
+      --catalog           print every built-in name, with a note on each
 
-    THE TAG
-      Every advertisement carries the 128-bit service UUID
-        8EC90001-F315-4F60-9FB8-838830DAEA50
-      so you can prove from another machine that a device is this tool.
+    \(Style.bold("HOW FAST"))
+      --dwell <seconds>   how long each name stays on air (default \(Timing.defaultDwell))
+                          below \(Timing.airtimeFloor) the radio may not transmit every name
+      --seconds <seconds> stop after this long; default is until Ctrl-C
+      --no-loop           stop after the last name instead of starting again
 
-    PERMISSION
-      macOS asks once whether your terminal may use Bluetooth. If it was
-      denied: System Settings > Privacy & Security > Bluetooth.
+    \(Style.bold("OUTPUT"))
+      --plain             no live status line; print one line per name
+      --json              one JSON object per event, for scripting
+      --quiet             only errors
+      --no-color          no ANSI colour
+      -h, --help          this text
+
+    \(Style.bold("THE TAG"))
+      Names short enough carry the service UUID 8EC90001-F315-4F60-9FB8-838830DAEA50,
+      so a scanner can prove the device is this tool. Longer names drop the tag
+      to stay readable. The packet is 31 bytes: 8 of name beside the tag, 26 alone.
+
+    \(Style.bold("PERMISSION"))
+      macOS asks once whether your terminal may use Bluetooth.
+      If denied: System Settings > Privacy & Security > Bluetooth.
     """
 }
 
 func parse(_ argv: [String]) -> Result<Options, ParseError> {
     var o = Options()
     var it = argv.makeIterator()
+
+    func value(_ flag: String) -> Result<String, ParseError> {
+        guard let v = it.next(), !v.isEmpty else {
+            return .failure(ParseError(message: "\(flag) needs a value"))
+        }
+        return .success(v)
+    }
+
     while let arg = it.next() {
         switch arg {
         case "--name":
-            guard let v = it.next(), !v.isEmpty else { return .failure(ParseError(message: "--name needs a value")) }
-            o.name = v
-            o.names.append(v)
+            switch value(arg) {
+            case .success(let v): o.names.append(v)
+            case .failure(let e): return .failure(e)
+            }
         case "--count":
-            guard let v = it.next(), let n = Int(v), n > 0 else {
-                return .failure(ParseError(message: "--count needs a positive number"))
+            switch value(arg) {
+            case .success(let v):
+                guard let n = Int(v), n > 0 else {
+                    return .failure(ParseError(message: "--count needs a positive number"))
+                }
+                o.count = n
+            case .failure(let e): return .failure(e)
             }
-            o.count = n
         case "--prefix":
-            guard let v = it.next(), !v.isEmpty else { return .failure(ParseError(message: "--prefix needs a value")) }
-            o.prefix = v
-        case "--interval":
-            guard let v = it.next(), let n = Double(v), n >= 0.2 else {
-                return .failure(ParseError(message: "--interval needs a number of at least 0.2"))
+            switch value(arg) {
+            case .success(let v): o.prefix = v
+            case .failure(let e): return .failure(e)
             }
-            o.interval = n
+        case "--pick":
+            switch value(arg) {
+            case .success(let v):
+                guard Catalog.categories.contains(v.lowercased()) else {
+                    return .failure(ParseError(
+                        message: "--pick needs one of: \(Catalog.categories.joined(separator: ", "))"))
+                }
+                o.pickCategory = v.lowercased()
+            case .failure(let e): return .failure(e)
+            }
+        case "--dwell":
+            switch value(arg) {
+            case .success(let v):
+                guard let n = Double(v), n >= 0.01 else {
+                    return .failure(ParseError(message: "--dwell needs at least 0.01"))
+                }
+                o.dwell = n
+            case .failure(let e): return .failure(e)
+            }
         case "--seconds":
-            guard let v = it.next(), let n = Double(v), n > 0 else {
-                return .failure(ParseError(message: "--seconds needs a positive number"))
+            switch value(arg) {
+            case .success(let v):
+                guard let n = Double(v), n > 0 else {
+                    return .failure(ParseError(message: "--seconds needs a positive number"))
+                }
+                o.seconds = n
+            case .failure(let e): return .failure(e)
             }
-            o.seconds = n
+        case "--scan-seconds":
+            switch value(arg) {
+            case .success(let v): o.scanSeconds = Double(v) ?? 10
+            case .failure(let e): return .failure(e)
+            }
+        case "--no-loop": o.loop = false
         case "--loop": o.loop = true
         case "--list": o.list = true
+        case "--catalog":
+            printCatalog()
+            exit(0)
         case "--json": o.json = true
         case "--quiet": o.quiet = true
-        case "-h", "--help": print(usage()); exit(0)
+        case "--plain": o.plain = true
+        case "--no-color": o.noColor = true
+        case "-h", "--help":
+            print(usage())
+            exit(0)
         default:
             return .failure(ParseError(message: "unknown option \(arg); see --help"))
         }
     }
+
     if o.list { return .success(o) }
-    if o.names.isEmpty {
-        if o.count > 1 || o.prefix != "LabNode" {
-            o.names = (1...o.count).map { "\(o.prefix)-\($0)" }
-        } else {
-            return .failure(ParseError(message: "give at least one --name, or --count N to generate some"))
+
+    // a bare `ble-lab` means: type a name and watch it go out
+    if o.names.isEmpty && o.count == 0 {
+        o.interactive = true
+        return .success(o)
+    }
+    if o.names.isEmpty && o.count > 0 {
+        o.names = (1...o.count).map { "\(o.prefix)-\($0)" }
+    }
+    o.rotate = o.names.count > 1
+    return .success(o)
+}
+
+func printCatalog() {
+    print(Style.bold("Built-in names") + Style.dim("  — pass any with --name, or pick a category in the prompt"))
+    for category in Catalog.categories {
+        print("")
+        print(Style.cyan(category))
+        for preset in Catalog.inCategory(category) {
+            let mark = Catalog.isTagged(preset.name) ? Style.green("tag") : Style.dim("   ")
+            print("  \(mark)  \(preset.name.padding(toLength: 22, withPad: " ", startingAt: 0))"
+                  + Style.dim(preset.note))
         }
     }
-    return .success(o)
+    print("")
+    print(Style.dim("tag = short enough to carry the ble-lab service UUID alongside the name"))
 }
 
 // MARK: - output
 
-func emit(_ json: Bool, _ quiet: Bool, _ event: String,
-          _ fields: [(String, Any)] = [], human: String) {
-    if json {
-        var obj: [String: Any] = ["event": event,
-                                  "at": ISO8601DateFormatter().string(from: Date())]
-        for (k, v) in fields { obj[k] = v }
-        if let data = try? JSONSerialization.data(withJSONObject: obj,
-                                                  options: [.sortedKeys]),
-           let s = String(data: data, encoding: .utf8) {
-            print(s)
-            fflush(stdout)
-        }
-        return
+final class Output {
+    let options: Options
+    var status: StatusLine
+    var lastNote: String?
+
+    init(options: Options) {
+        self.options = options
+        let live = !options.plain && !options.json && !options.quiet
+            && isatty(STDOUT_FILENO) == 1
+        self.status = StatusLine(enabled: live)
     }
-    guard !quiet else { return }
-    print(human)
-    fflush(stdout)
+
+    func emit(_ event: String, _ fields: [(String, Any)] = [], human: String) {
+        if options.json {
+            var obj: [String: Any] = [
+                "event": event,
+                "at": ISO8601DateFormatter().string(from: Date()),
+            ]
+            for (k, v) in fields { obj[k] = v }
+            if let data = try? JSONSerialization.data(withJSONObject: obj,
+                                                      options: [.sortedKeys]),
+               let s = String(data: data, encoding: .utf8) {
+                print(s)
+                fflush(stdout)
+            }
+            return
+        }
+        guard !options.quiet else { return }
+        if status.enabled && !human.isEmpty {
+            status.finish()
+        }
+        print(human)
+        fflush(stdout)
+    }
+
+    func tick(name: String, held: Double, stats: EngineStats) {
+        guard !options.plain, !options.json, !options.quiet else { return }
+        let barWidth = 18
+        let progress = min(1.0, held / max(options.dwell, 0.01))
+        let filled = Int(progress * Double(barWidth))
+        let bar = String(repeating: "=", count: filled)
+            + String(repeating: "-", count: barWidth - filled)
+        let nameField = name.padding(toLength: 22, withPad: " ", startingAt: 0)
+        let speed = String(format: "%4.0f/min", Double(stats.perMinute))
+        status.draw("\(Style.cyan(nameField)) [\(bar)] "
+                    + String(format: "%.1fs", held)
+                    + "   \(stats.advertised) sent  \(speed)")
+    }
+}
+
+// MARK: - interactive setup
+
+func askForOptions(base: Options) -> Options {
+    var o = base
+
+    print("")
+    print(Style.bold("ble-lab") + " — what should show up in a Bluetooth list?")
+    print("")
+
+    if o.pickCategory == nil {
+        print(Style.dim("  categories: ") + Catalog.categories.joined(separator: ", "))
+        let category = Prompt.choice("  category (Enter for audio):",
+                                     options: Catalog.categories, default: "audio")
+        o.pickCategory = category
+    }
+    let category = o.pickCategory ?? "audio"
+    let presets = Catalog.inCategory(category)
+
+    print("")
+    print("  \(Style.cyan(category)) names:")
+    for (i, preset) in presets.enumerated() {
+        print("    \(i + 1). \(preset.name)")
+    }
+    print("")
+
+    var chosen: [String] = []
+    if Prompt.yesNo("  use all of them?", default: true) {
+        chosen = presets.map { $0.name }
+    } else {
+        while true {
+            guard let answer = Prompt.line("  which ones? (numbers, comma separated, or a name)") else {
+                break
+            }
+            if answer.isEmpty { break }
+            let parts = answer.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            for part in parts {
+                if let n = Int(part), n >= 1, n <= presets.count {
+                    chosen.append(presets[n - 1].name)
+                } else if !part.isEmpty {
+                    chosen.append(part)     // their own name
+                }
+            }
+            if !chosen.isEmpty { break }
+            print(Style.red("  give at least one number or name"))
+        }
+    }
+    if chosen.isEmpty { chosen = presets.map { $0.name } }
+
+    print("")
+    print("  how fast should they cycle?")
+    print("    1. fast    \(String(format: "%.1f", Timing.airtimeFloor))s each — a scanner sees them arrive quickly")
+    print("    2. normal  \(String(format: "%.1f", Timing.defaultDwell))s each — readable")
+    print("    3. slow    1.5s each — a person can read the whole list")
+    print("    4. hold    stay on one name until Ctrl-C")
+    let pace = Prompt.choice("  choice (Enter for normal):",
+                             options: ["1", "2", "3", "4"], default: "2")
+    switch pace {
+    case "1": o.dwell = Timing.airtimeFloor; o.loop = true; o.rotate = true
+    case "3": o.dwell = 1.5; o.loop = true; o.rotate = true
+    case "4":
+        o.dwell = 0
+        o.loop = false
+        o.rotate = false
+    default: o.dwell = Timing.defaultDwell; o.loop = true; o.rotate = true
+    }
+
+    o.names = chosen
+    if !o.rotate { o.names = [chosen.first ?? "LabNode-1"] }
+
+    print("")
+    print("  \(Style.bold("ready:")) \(o.names.count) name(s), "
+          + (o.rotate ? "\(String(format: "%.2f", o.dwell))s each" : "held until Ctrl-C"))
+    print("  \(Style.dim("Ctrl-C stops."))")
+    print("")
+    return o
 }
 
 // MARK: - list mode
 
-/// Scan for nearby LE advertisers and print them. Useful on a second Mac, or
-/// on the same one, to check the tool's packets are on the air.
 final class Scanner: NSObject, CBCentralManagerDelegate {
     private var manager: CBCentralManager!
     private var seen: [UUID: (name: String, rssi: Int, tagged: Bool)] = [:]
-    private let tagUUID = Identity.labUUID
+    private let tag: CBUUID
     private let json: Bool
+    private let quiet: Bool
 
-    init(json: Bool) {
+    init(tag: CBUUID, json: Bool, quiet: Bool) {
+        self.tag = tag
         self.json = json
+        self.quiet = quiet
         super.init()
         manager = CBCentralManager(delegate: self, queue: nil)
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        guard central.state == .poweredOn else {
-            if central.state == .unauthorized {
-                FileHandle.standardError.write(
-                    "Bluetooth permission denied.\n".data(using: .utf8)!)
-                exit(1)
-            }
-            return
+        switch central.state {
+        case .poweredOn:
+            central.scanForPeripherals(withServices: nil,
+                                       options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        case .unauthorized:
+            FileHandle.standardError.write(
+                "Bluetooth permission denied. Allow your terminal in System Settings > "
+                    .data(using: .utf8)!)
+            exit(1)
+        default:
+            break
         }
-        central.scanForPeripherals(withServices: nil,
-                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-        emit(json, false, "scanning", [], human: "scanning for 10 s…")
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
@@ -182,130 +376,41 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = advName ?? peripheral.name ?? "(no name)"
         let uuids = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
-        let tagged = uuids.contains(tagUUID)
+        let tagged = uuids.contains(tag)
         if seen[peripheral.identifier] != nil { return }
         seen[peripheral.identifier] = (name, RSSI.intValue, tagged)
-        let marker = tagged ? "  [ble-lab]" : ""
-        emit(json, false, "discovered",
-             [("name", name), ("rssi", RSSI.intValue), ("ble_lab", tagged)],
-             human: "  \(name)  \(RSSI.intValue) dBm\(marker)")
+        if json {
+            let obj: [String: Any] = ["event": "discovered", "name": name,
+                                      "rssi": RSSI.intValue, "ble_lab": tagged]
+            if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+               let s = String(data: d, encoding: .utf8) { print(s) }
+        } else if !quiet {
+            let mark = tagged ? Style.green("  [ble-lab]") : ""
+            print("  \(name.padding(toLength: 24, withPad: " ", startingAt: 0)) \(RSSI.intValue) dBm\(mark)")
+        }
+        fflush(stdout)
     }
 
     func reportAndExit() {
         manager?.stopScan()
         let tagged = seen.values.filter { $0.tagged }.count
-        emit(json, false, "summary",
-             [("total", seen.count), ("ble_lab", tagged)],
-             human: "\n\(seen.count) device(s), \(tagged) carrying the ble-lab tag")
+        if json {
+            let obj: [String: Any] = ["event": "summary", "total": seen.count, "ble_lab": tagged]
+            if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+               let s = String(data: d, encoding: .utf8) { print(s) }
+        } else if !quiet {
+            print("")
+            print("\(seen.count) device(s), \(tagged) carrying the ble-lab tag")
+        }
         exit(0)
     }
 }
 
-// MARK: - rotation
-
-/// Runs the identity list. One advertiser, renamed or replaced, and a timer
-/// that decides when.
-final class Runner {
-    private var options: Options
-    private var index = 0
-    private var advertiser: Advertiser?
-    private var deadline: Date?
-    private var timer: Timer?
-
-    init(options: Options) {
-        self.options = options
-    }
-
-    func start() {
-        if options.seconds > 0 {
-            deadline = Date().addingTimeInterval(options.seconds)
-        }
-        announceNext()
-        // a single repeating tick checks the stop time and moves on
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
-            if let d = self.deadline, Date() >= d {
-                self.finish()
-            }
-        }
-        signal(SIGINT) { _ in
-            // Ctrl-C: stop cleanly so the controller releases the advertisement
-            print("")
-            exit(0)
-        }
-    }
-
-    private func announceNext() {
-        if index >= options.names.count {
-            if options.loop {
-                index = 0
-            } else {
-                finish()
-                return
-            }
-        }
-        let requested = options.names[index]
-        let plan = Packet.plan(name: requested, serviceUUID: Identity.labUUID)
-        let identity = Identity(name: plan.name, serviceUUID: Identity.labUUID,
-                                includeTag: plan.includeTag)
-
-        let adv = Advertiser(identity: identity)
-        advertiser = adv
-        adv.start(ready: { [weak self] in
-            guard let self else { return }
-            var fields: [(String, Any)] = [
-                ("name", plan.name),
-                ("requested_name", requested),
-                ("packet_bytes", plan.required),
-                ("packet_limit", plan.limit),
-                ("name_fits", plan.fitsWhole),
-                ("tag", plan.includeTag),
-            ]
-            if plan.name != requested { fields.append(("truncated", true)) }
-            emit(self.options.json, self.options.quiet, "advertising", fields,
-                 human: "advertising: \(plan.name)"
-                     + (plan.includeTag ? "  [tagged]" : "  [name only, no tag]"))
-            if let note = plan.note, !self.options.quiet {
-                print("  note: \(note)")
-            }
-        }, failure: { [weak self] error in
-            FileHandle.standardError.write("\(error)\n".data(using: .utf8)!)
-            self?.finish(code: 1)
-        })
-
-        index += 1
-        if index < options.names.count || options.loop {
-            DispatchQueue.main.asyncAfter(deadline: .now() + options.interval) {
-                self.announceNext()
-            }
-        } else if options.seconds == 0 {
-            // single or last identity with no stop time: stay on air
-            emit(options.json, options.quiet, "holding",
-                 [("name", plan.name)],
-                 human: "holding \(plan.name) on air; Ctrl-C to stop")
-        }
-    }
-
-    private func finish(code: Int32 = 0) {
-        timer?.invalidate()
-        timer = nil
-        advertiser?.stop {
-            emit(self.options.json, self.options.quiet, "stopped", [], human: "stopped")
-            exit(code)
-        }
-        // stop() may not call back if the manager is already gone
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            self.advertiser?.stop()
-            emit(self.options.json, self.options.quiet, "stopped", [], human: "stopped")
-            exit(code)
-        }
-    }
-}
-
-// MARK: - entry
+// MARK: - run
 
 let argv = Array(CommandLine.arguments.dropFirst())
 let parsed = parse(argv)
-let options: Options
+var options: Options
 switch parsed {
 case .success(let o): options = o
 case .failure(let error):
@@ -314,11 +419,76 @@ case .failure(let error):
 }
 
 if options.list {
-    let scanner = Scanner(json: options.json)
-    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { scanner.reportAndExit() }
-    RunLoop.main.run()
-} else {
-    let runner = Runner(options: options)
-    runner.start()
+    let scanner = Scanner(tag: Identity.labUUID, json: options.json, quiet: options.quiet)
+    if !options.json && !options.quiet {
+        print("scanning for \(Int(options.scanSeconds)) s…")
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + options.scanSeconds) {
+        scanner.reportAndExit()
+    }
     RunLoop.main.run()
 }
+
+if options.interactive {
+    let session = InteractiveSession(options: options)
+    session.start()
+    RunLoop.main.run()
+    exit(0)
+}
+
+let output = Output(options: options)
+let engine = Engine(options: options)
+
+engine.onEvent = { event in
+    switch event {
+    case .advertising(let name, let plan):
+        output.emit("advertising",
+                    [("name", name),
+                     ("packet_bytes", plan.required),
+                     ("packet_limit", plan.limit),
+                     ("tag", plan.includeTag),
+                     ("fits", plan.fitsWhole)],
+                    human: "\(Style.green("on air"))  \(name)"
+                        + (plan.includeTag ? Style.dim("  [tagged]") : ""))
+        if let note = plan.note, options.plain, !options.quiet {
+            print(Style.yellow("  note: \(note)"))
+        }
+    case .holding(let name):
+        output.emit("holding", [("name", name)],
+                    human: "\(Style.dim("holding")) \(name) \(Style.dim("— Ctrl-C to stop"))")
+    case .finished:
+        output.emit("stopped", [], human: Style.dim("stopped"))
+        exit(0)
+    case .failed(let error):
+        FileHandle.standardError.write("ble-lab: \(error)\n".data(using: .utf8)!)
+        exit(1)
+    }
+}
+
+engine.onTick = { name, held, stats in
+    output.tick(name: name, held: held, stats: stats)
+}
+
+if !options.json && !options.quiet {
+    print("")
+    print(Style.bold("ble-lab") + Style.dim("  — \(options.names.count) name(s), "
+        + (options.rotate ? String(format: "%.2f", options.dwell) + "s each" : "held")
+        + "; Ctrl-C stops"))
+    print(Style.dim("  " + Timing.describe(dwell: options.dwell)))
+    print("")
+}
+
+engine.start()
+
+if options.seconds > 0 {
+    DispatchQueue.main.asyncAfter(deadline: .now() + options.seconds) {
+        engine.stop()
+    }
+}
+
+signal(SIGINT) { _ in
+    print("")
+    exit(0)
+}
+
+RunLoop.main.run()

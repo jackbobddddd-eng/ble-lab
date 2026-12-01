@@ -94,9 +94,9 @@ final class Advertiser: NSObject, CBPeripheralManagerDelegate {
     /// Change the name without tearing the object down. Measured at
     /// 50-260 ms per change; the controller may or may not emit a
     /// didStartAdvertising callback for each, so this does not wait for one.
-    func rename(to newName: String) {
+    func rename(to newName: String, includeTag: Bool? = nil) {
         identity = Identity(name: newName, serviceUUID: identity.serviceUUID,
-                            includeTag: identity.includeTag)
+                            includeTag: includeTag ?? identity.includeTag)
         guard let manager, manager.state == .poweredOn else { return }
         manager.stopAdvertising()
         manager.startAdvertising(payload())
