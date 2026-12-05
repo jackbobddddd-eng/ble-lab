@@ -31,6 +31,7 @@ struct Options {
     var dwell: Double = Timing.defaultDwell
     var seconds: Double = 0            // 0 = until Ctrl-C
     var loop = true
+    var loopExplicit = false
     var list = false
     var pickCategory: String? = nil
     var interactive = false
@@ -68,7 +69,7 @@ func usage() -> String {
 
     \(Style.bold("WHAT APPEARS"))
       --name <name>       a name to advertise; repeat for several
-      --count N           generate N names (LabNode-1 … LabNode-N)
+      --count N           generate N names (LabNode-1 … LabNode-N), then hold the last
       --prefix <text>     prefix for generated names (default LabNode)
       --pick <category>   choose from the built-in names in a category:
                           \(Catalog.categories.joined(separator: ", "))
@@ -78,7 +79,8 @@ func usage() -> String {
       --dwell <seconds>   how long each name stays on air (default \(Timing.defaultDwell))
                           below \(Timing.airtimeFloor) the radio may not transmit every name
       --seconds <seconds> stop after this long; default is until Ctrl-C
-      --no-loop           stop after the last name instead of starting again
+      --loop              cycle after the last name; timed runs cycle by default
+      --no-loop           hold the last name instead of starting again
 
     \(Style.bold("OUTPUT"))
       --plain             no live status line; print one line per name
@@ -163,8 +165,8 @@ func parse(_ argv: [String]) -> Result<Options, ParseError> {
             case .success(let v): o.scanSeconds = Double(v) ?? 10
             case .failure(let e): return .failure(e)
             }
-        case "--no-loop": o.loop = false
-        case "--loop": o.loop = true
+        case "--no-loop": o.loop = false; o.loopExplicit = true
+        case "--loop": o.loop = true; o.loopExplicit = true
         case "--list": o.list = true
         case "--catalog":
             printCatalog()
@@ -192,6 +194,9 @@ func parse(_ argv: [String]) -> Result<Options, ParseError> {
         o.names = (1...o.count).map { "\(o.prefix)-\($0)" }
     }
     o.rotate = o.names.count > 1
+    if o.seconds == 0 && !o.loopExplicit {
+        o.loop = false
+    }
     return .success(o)
 }
 
@@ -455,7 +460,7 @@ engine.onEvent = { event in
         }
     case .holding(let name):
         output.emit("holding", [("name", name)],
-                    human: "\(Style.dim("holding")) \(name) \(Style.dim("— Ctrl-C to stop"))")
+                    human: "\(Style.dim("holding")) \(name) \(Style.dim("on air; Ctrl-C to stop"))")
     case .finished:
         output.emit("stopped", [], human: Style.dim("stopped"))
         exit(0)
