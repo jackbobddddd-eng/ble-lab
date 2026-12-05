@@ -43,5 +43,29 @@ for name in "AirPods Pro" "Sony WH-1000XM5" "Not A Real Device"; do
 done
 
 echo
+echo "hold last identity"
+
+hold_log="$ROOT/.build/hold-last.jsonl"
+"$BIN" --count 3 --dwell 0.02 --json >"$hold_log" 2>&1 &
+hold_pid=$!
+holding_seen=0
+for _ in {1..50}; do
+  if grep -q '"event":"holding".*"name":"LabNode-3"' "$hold_log"; then
+    holding_seen=1
+    break
+  fi
+  kill -0 "$hold_pid" 2>/dev/null || break
+  sleep 0.1
+done
+check "count run reports holding LabNode-3" 1 "$holding_seen"
+
+# Several dwell periods after the last name, the process must still be alive.
+sleep 0.2
+if kill -0 "$hold_pid" 2>/dev/null; then still_running=1; else still_running=0; fi
+check "last identity stays on air after its dwell" 1 "$still_running"
+kill -INT "$hold_pid" 2>/dev/null || true
+wait "$hold_pid" 2>/dev/null || true
+
+echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

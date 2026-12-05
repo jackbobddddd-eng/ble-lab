@@ -39,7 +39,8 @@ Type another name at any point and it replaces the one on air. Commands:
 ```sh
 ./ble-lab --name "iPhone"                      # one name, held
 ./ble-lab --name "AirPods Pro" --name "Bose QC45"   # a list you wrote
-./ble-lab --count 20 --dwell 0.4               # LabNode-1 … LabNode-20, cycled
+./ble-lab --count 20 --dwell 0.4               # LabNode-1 … LabNode-20, then holds the last
+./ble-lab --count 20 --loop --dwell 0.4        # or cycle the generated names until Ctrl-C
 ./ble-lab --pick beacon                        # choose from a category, then run
 ./ble-lab --list                               # what is nearby right now
 ./ble-lab --catalog                            # every built-in name
@@ -151,7 +152,8 @@ catalog cannot quietly contain a name that would be cut.
 --catalog            print every built-in name and exit
 --dwell <seconds>    how long each name stays on air (default 0.4, min 0.01)
 --seconds <seconds>  stop after this long; default is until Ctrl-C
---no-loop            stop after the last name instead of starting again
+--loop               cycle after the last name; timed runs cycle by default
+--no-loop            hold the last name instead of starting again
 --list               scan for nearby devices and exit
 --scan-seconds N     how long --list scans (default 10)
 --plain              no live status line; one line per name
